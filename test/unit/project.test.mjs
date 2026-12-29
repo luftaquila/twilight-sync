@@ -151,7 +151,7 @@ test('normal tabs switched off: the open-tab section echoes the last synced one'
   const echo = { ws1: ['remote-a', 'remote-b'] };
   const { map } = TS.project.build(
     fixture(),
-    ctx({ options: { normalTabs: false, shortcuts: true }, normalChildrenEcho: uuid => echo[uuid] })
+    ctx({ options: { normalTabs: false, shortcuts: true }, baseLists: id => ({ normalChildren: echo[id] }) })
   );
   assert.deepEqual(plain(map.get('ws1').data.normalChildren), ['remote-a', 'remote-b']);
   assert.deepEqual(plain(map.get('ws2').data.normalChildren), []);

@@ -46,8 +46,14 @@
 - Tab `title` and non-static `icon` soft: outside the hard digest, uploaded only within `SETTLE_MS` after a hard change made here or for a record without baseline. Static icons and labels hard
 - Deletion only on confirmed absence (`model.confirmAbsent`): gone from every synced window, space gone from the space list, container identity gone
   - Anything not projectable this cycle is `pending`, never a deletion
+- Ordered id lists (`layout`, `children`, `normalChildren`) never cause ping-pong (`settledList` in `project.js`)
+  - Listed id missing locally: kept, unless projected under another parent or its deletion is being uploaded
+  - Id with an unresolved remote change (`model.defer`: failed record, withheld deletion): listed exactly as in the baseline
+  - Deletions held by the capture guard (`model.holdDeletions`): still listed until sent
+  - Baseline entries of these records carry their lists (`x`); an acknowledged or applied deletion removes the id from them
+  - Any change to these lists passes `test/unit/convergence.test.mjs`
 - Options never cause ping-pong
-  - Open-tab sync off: open tabs and their splits pending, incoming ones skipped (unacknowledged), `space.normalChildren` echoes the baseline (`x.normalChildren`)
+  - Open-tab sync off: open tabs and their splits pending, incoming ones skipped (unacknowledged), `space.normalChildren` echoes the baseline
   - Shortcut sync off: key records skipped and pending
 - A page in use never navigated by a remote change
   - Unloaded: session state retargeted

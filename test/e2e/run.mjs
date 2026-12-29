@@ -707,6 +707,21 @@ try {
     return 'y before x on B';
   });
 
+  await gate('G4l', 'a synced tab moved to an about: page keeps its record and place without ping-pong', async () => {
+    const id = await A.openTab(page(12));
+    await waitFor(() => B.tab(id), { label: 'tab on B' });
+    const load = url =>
+      A.exec(`el(arguments[0]).linkedBrowser.loadURI(Services.io.newURI(arguments[1]), { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });`, [id, url]);
+    await load('about:license');
+    await waitFor(async () => (await A.tab(id))?.liveUrl === 'about:license', { label: 'about: page on A' });
+    await sleep(5000);
+    const quiet = await quietFor(8000, 'tab on an about: page');
+    assert(observer.get(id).url === page(12), `server url ${observer.get(id).url}`);
+    await load(page(13));
+    await waitFor(async () => (await B.tab(id))?.session.url === page(13), { label: 'next page on B' });
+    return quiet;
+  });
+
   await gate('G5', 'keyboard shortcuts: change, clear, reset', async () => {
     // key_reload → Ctrl+Shift+Y on A (CustomKeys format of this platform).
     const platform = await A.exec(`return AppConstants.platform;`).catch(() => null);
@@ -751,9 +766,13 @@ try {
     const { value: text } = await waitFor(() => B.mar.alertText(), { label: 'confirmation on B' });
     assert(/space|Space/.test(text), `dialog text ${text}`);
     assert(observer.get(ws2) === null, 'server dropped the space');
+    // B still has the space: an unanswered prompt must not start a fight over
+    // the space list.
+    await sleep(4000);
+    const quiet = await quietFor(8000, 'unanswered space deletion prompt');
     await B.mar.acceptAlert();
     await waitFor(async () => !(await B.exec(`return W.gZenWorkspaces.getWorkspaces().some(s => s.uuid === arguments[0]);`, [ws2])), { label: 'space removed on B' });
-    return 'confirmed';
+    return `${quiet} while asking, then confirmed`;
   });
 
   await gate('G8', 'matrix quiescence (no A↔B ping-pong)', async () => {
@@ -928,10 +947,15 @@ try {
       label: 'guard prompt on A',
     });
     assert(synced.every(id => observer.records.has(id)), 'deletions left A before confirmation');
+    await sleep(3000);
+    await quietFor(6000, 'unanswered guard prompt on A');
     await A.content(`document.getElementById('guard-confirm').click();`);
     await waitFor(() => synced.every(id => !observer.records.has(id)), { timeout: 20000, label: 'deletions on the server' });
     // B withholds such a large incoming deletion until confirmed there too.
-    await sleep(3000);
+    await sleep(4000);
+    await quietFor(6000, 'unanswered guard prompt on B');
+    const listed = [...observer.records.values()].flatMap(r => (r.kind === 'space' ? r.data.normalChildren : []));
+    assert(!synced.some(id => listed.includes(id)), 'a space still lists deleted tabs');
     const stillOnB = await B.exec(`return arguments[0].filter(id => !!el(id)).length;`, [synced]);
     assert(stillOnB === synced.length, `B deleted ${synced.length - stillOnB} tabs without asking`);
     await B.openPopupPage();

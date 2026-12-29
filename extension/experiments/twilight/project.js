@@ -13,6 +13,8 @@
  *     the URL waits for the tab to become safe to retarget
  *   - anything locally present but not projectable this cycle is reported in
  *     `pending`, which the diff never reads as a deletion
+ *   - ordered id lists follow the baseline for ids this device cannot speak
+ *     for (settledList)
  *   - keyboard shortcut records are merged in from keys.js
  *
  * Pure: everything browser-specific arrives through `ctx`, so the Node unit
@@ -250,6 +252,36 @@
   }
 
   /**
+   * An ordered id list as this device reports it. Devices can hold different
+   * items for a while (a deletion waiting for the user, a record that failed
+   * to apply, a tab on an about: page); if each one listed just what it has,
+   * they would overwrite each other's list forever. So a list only changes for
+   * what this device knows:
+   *   - a listed id missing here stays, after its listed predecessor, unless it
+   *     moved to another parent or its deletion is being uploaded
+   *   - an id whose remote change is unresolved here (ctx.isDeferred) is listed
+   *     exactly where the baseline lists it
+   *
+   * @param {Array<string>} local - ids in local order
+   * @param {Array<string>} base - the same list in the baseline
+   * @param {Set<string>} projected - ids projected anywhere in this cycle
+   */
+  function settledList(local, base, ctx, projected) {
+    const known = new Set(base);
+    const list = local.filter(id => known.has(id) || !ctx.isDeferred?.(id));
+    const listed = new Set(list);
+    let next = 0;
+    for (const id of known) {
+      if (listed.has(id)) {
+        next = list.indexOf(id) + 1;
+      } else if (!(projected.has(id) && !ctx.isDeferred?.(id)) && !ctx.isLeaving?.(id)) {
+        list.splice(next++, 0, id);
+      }
+    }
+    return list;
+  }
+
+  /**
    * @param {object} sidebar - output of TS.sidebar.collect()
    * @param {object} ctx
    * @param {{normalTabs: boolean, shortcuts: boolean}} ctx.options
@@ -258,6 +290,9 @@
    * @param {Function} ctx.liveFolderData - (folderId) → object|null
    * @param {object} ctx.holds - { tabId: {url, title, icon} }
    * @param {?{records: Array, pending: Array}} ctx.keys - from keys.js
+   * @param {Function} [ctx.baseLists] - (recordId) → the record's id lists in the baseline
+   * @param {Function} [ctx.isDeferred] - (id) → a remote change of it is unresolved here
+   * @param {Function} [ctx.isLeaving] - (id) → deleted here, the deletion is being uploaded
    * @returns {{map: Map<string, {kind, data}>, pending: Set<string>}}
    */
   function build(sidebar, ctx) {
@@ -267,6 +302,14 @@
     const pending = new Set();
     const pc = projectionContext(sidebar, ctx, util, pending);
     const guid = id => ctx.guidForContextId(id, { create: true });
+    const spaces = (sidebar.spaces || []).filter(s => s?.uuid);
+    const projected = new Set([
+      ...spaces.map(s => s.uuid),
+      ...pc.folders.map(f => f.id),
+      ...pc.syncableTabIds,
+      ...pc.splitIds,
+    ]);
+    const settled = (local, base) => settledList(local, base || [], ctx, projected);
 
     // Containers
     for (const identity of ctx.containerIdentities()) {
@@ -284,8 +327,8 @@
     }
 
     // Spaces
-    const spaces = (sidebar.spaces || []).filter(s => s?.uuid);
     for (const space of spaces) {
+      const base = ctx.baseLists?.(space.uuid);
       map.set(space.uuid, {
         kind: K.SPACE,
         data: {
@@ -294,12 +337,12 @@
           icon: space.icon ?? null,
           theme: space.theme ?? null,
           containerGuid: guid(space.containerTabId),
-          children: childSequence(pc, { space: space.uuid, section: "pinned" }),
+          children: settled(childSequence(pc, { space: space.uuid, section: "pinned" }), base?.children),
           // Without open-tab sync this device can't know the normal section:
           // it echoes the last synced one so devices never fight over it.
           normalChildren: ctx.options.normalTabs
-            ? childSequence(pc, { space: space.uuid, section: "normal" })
-            : [...(ctx.normalChildrenEcho?.(space.uuid) || [])],
+            ? settled(childSequence(pc, { space: space.uuid, section: "normal" }), base?.normalChildren)
+            : [...(base?.normalChildren || [])],
         },
       });
     }
@@ -328,7 +371,7 @@
           workspaceUuid: folder.workspaceId || null,
           parentFolderId: folder.parentId || null,
           live,
-          children: childSequence(pc, { folder: folder.id }),
+          children: settled(childSequence(pc, { folder: folder.id }), ctx.baseLists?.(folder.id)?.children),
         },
       });
     }
@@ -375,17 +418,25 @@
 
     // Layout: space order + essentials order per container section.
     if (spaces.length) {
-      const essentials = {};
+      const base = ctx.baseLists?.(util.LAYOUT_RECORD_ID);
+      const local = {};
       for (const tab of pc.tabs) {
         if (!tab.zenEssential) {
           continue;
         }
         const key = guid(tab.userContextId) || "default";
-        (essentials[key] ||= []).push(tab.zenSyncId);
+        (local[key] ||= []).push(tab.zenSyncId);
+      }
+      const essentials = {};
+      for (const key of new Set([...Object.keys(local), ...Object.keys(base?.essentials || {})])) {
+        const ids = settled(local[key] || [], base?.essentials?.[key]);
+        if (ids.length) {
+          essentials[key] = ids;
+        }
       }
       map.set(util.LAYOUT_RECORD_ID, {
         kind: K.LAYOUT,
-        data: { spaces: spaces.map(s => s.uuid), essentials },
+        data: { spaces: settled(spaces.map(s => s.uuid), base?.spaces), essentials },
       });
     }
 

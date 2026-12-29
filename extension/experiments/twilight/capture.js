@@ -571,10 +571,14 @@
       TS.apply.processHolds();
       scheduleHoldRecheck();
       TS.model.invalidate();
-      const { changed, deleted } = TS.model.computeChanges();
+      const diff = () => {
+        const changes = TS.model.computeChanges();
+        // Reading window state may have filled the strip caches mid-transition.
+        TS.env.invalidateTabCaches();
+        return changes;
+      };
+      let { changed, deleted } = diff();
       const { map, pending } = TS.model.current();
-      // Reading window state may have filled the strip caches mid-transition.
-      TS.env.invalidateTabCaches();
 
       // A tab whose first entry hasn't been flushed sits in `pending`
       // (correctly never a deletion). One follow-up per distinct pending set
@@ -585,6 +589,9 @@
       }
       state.lastPendingKey = pendingKey;
 
+      if (!deleted.length) {
+        TS.model.holdDeletions([]);
+      }
       if (!changed.length && !deleted.length) {
         // A collection right after a burst of tab events can miss the change
         // by a beat; retry once per quiet stretch.
@@ -611,11 +618,18 @@
       }
       if (deleted.length && uploadedTabs > 30 && currentTabs < uploadedTabs * 0.1) {
         state.lastGuard = { uploadedTabs, currentTabs, wouldDelete: deleted.length };
+        // The lists wait with the deletions they belong to.
+        if (TS.model.holdDeletions(deleted)) {
+          ({ changed, deleted } = diff());
+        }
         TS.env.diag(`capture guard holds ${deleted.length} deletions (${currentTabs}/${uploadedTabs} tabs left)`);
         state.onLocalChanges?.({ changed, deleted: [], heldDeleted: deleted, guard: state.lastGuard });
         return;
       }
       state.lastGuard = null;
+      if (TS.model.holdDeletions([])) {
+        ({ changed, deleted } = diff());
+      }
       TS.env.diag(`diff (${reason}): changed=${changed.length} deleted=${deleted.length} pending=${pending.size}`);
       state.onLocalChanges?.({ changed, deleted });
     } catch (e) {

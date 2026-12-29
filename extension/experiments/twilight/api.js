@@ -186,7 +186,9 @@ this.twilightSync = class extends ExtensionAPI {
         markUploaded: payload =>
           guarded(
             TS => {
-              TS.model.markUploaded({ records: payload?.records || [], deleted: payload?.deleted || [] });
+              if (TS.model.markUploaded({ records: payload?.records || [], deleted: payload?.deleted || [] })) {
+                TS.capture.schedule("lists-after-deletions");
+              }
               return { success: true };
             },
             e => ({ success: false, error: errorOf(e) })

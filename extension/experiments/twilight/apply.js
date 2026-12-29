@@ -250,7 +250,11 @@
     };
     // Withheld (guard, pending confirmation): unacknowledged but not an
     // error — no retry loop; the guard prompt / confirmation resolves it.
-    const withhold = entry => skipped.add(entry.key);
+    const withheld = new Set();
+    const withhold = entry => {
+      skipped.add(entry.key);
+      withheld.add(entry.key);
+    };
 
     // Container upserts first: tabs and spaces resolve containers through
     // them. Container deletions wait behind the window check and the guard.
@@ -353,6 +357,7 @@
         TS.model.dropHold(entry.key);
       }
     }
+    TS.model.defer([...failed, ...withheld]);
     return { failed: [...failed], skipped: [...skipped], guard };
   }
 
@@ -554,14 +559,16 @@
             return;
           }
           const spaces = win.gZenWorkspaces.getWorkspaces();
-          if (!spaces.some(s => s.uuid === uuid) || spaces.length <= 1) {
-            return;
-          }
-          if (await confirmRemoteSpaceDelete(win, uuid)) {
+          // Nothing to ask when it is gone already or the last space by now.
+          if (
+            spaces.length > 1 &&
+            spaces.some(s => s.uuid === uuid) &&
+            (await confirmRemoteSpaceDelete(win, uuid))
+          ) {
             await win.gZenWorkspaces.removeWorkspace(uuid);
           }
           // Either way the baseline entry goes: accepted → space and baseline
-          // gone; declined → the space is no longer in the baseline, so the
+          // gone; declined or the last space → no longer in the baseline, so the
           // next diff re-uploads it and revives it on the other devices.
           TS.model.noteApplied(uuid, null);
           TS.model.invalidate();

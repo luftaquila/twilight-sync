@@ -28,6 +28,10 @@
 
   let cache = null;
   const settleUntil = new Map();
+  // Ids whose remote change is unresolved here (see defer).
+  const deferred = new Set();
+  // Local deletions waiting for the user (see holdDeletions).
+  let heldDeletions = new Set();
   // Unit tests drive the settle window through TS.now.
   const clock = () => (typeof TS.now === "function" ? TS.now() : Date.now());
 
@@ -256,7 +260,12 @@
       liveFolderData: id => TS.env.modules.ZenLiveFoldersManager?.getSyncableFolderData(id) ?? null,
       holds: data.holds,
       keys: TS.keys.project(data.uploaded, !!opts.shortcuts),
-      normalChildrenEcho: uuid => data.uploaded[uuid]?.x?.normalChildren || [],
+      baseLists: id => data.uploaded[id]?.x || null,
+      isDeferred: id => deferred.has(id),
+      isLeaving: id => {
+        const base = data.uploaded[id];
+        return !!base && !heldDeletions.has(id) && confirmAbsent(id, base);
+      },
     });
     const digests = new Map();
     for (const [id, rec] of map) {
@@ -275,6 +284,27 @@
 
   /* Mark: baseline */
 
+  /** The ordered id lists of a record, kept in its baseline entry as `x`. */
+  function listsOf(kind, data) {
+    const K = util().RECORD_KINDS;
+    const ids = list => (Array.isArray(list) ? [...list] : []);
+    switch (kind) {
+      case K.SPACE:
+        return { children: ids(data?.children), normalChildren: ids(data?.normalChildren) };
+      case K.FOLDER:
+        return { children: ids(data?.children) };
+      case K.LAYOUT: {
+        const essentials = {};
+        for (const [key, list] of Object.entries(data?.essentials || {})) {
+          essentials[key] = ids(list);
+        }
+        return { spaces: ids(data?.spaces), essentials };
+      }
+      default:
+        return null;
+    }
+  }
+
   function entryFor(kind, data) {
     const entry = {
       k: kind,
@@ -286,9 +316,12 @@
     } else if (kind === util().RECORD_KINDS.KEY) {
       // Kept whole: the default-equivalence check needs the binding.
       entry.x = data;
-    } else if (kind === util().RECORD_KINDS.SPACE) {
-      // Echoed by devices that don't sync open tabs.
-      entry.x = { normalChildren: Array.isArray(data?.normalChildren) ? data.normalChildren : [] };
+    } else {
+      // Echoed where this device can't speak for an item (project.js).
+      const lists = listsOf(kind, data);
+      if (lists) {
+        entry.x = lists;
+      }
     }
     return entry;
   }
@@ -369,30 +402,93 @@
     return { changed, deleted };
   }
 
-  /** Server acknowledged a put: the baseline advances from the SENT payload. */
+  /**
+   * A deletion the server has: the ids leave the baseline and its lists. A
+   * list that still named one then differs from the server's copy, so the next
+   * diff uploads it without the id.
+   * @returns {boolean} whether a list changed
+   */
+  function forget(ids) {
+    const uploaded = store().uploaded;
+    const gone = new Set(ids);
+    const K = util().RECORD_KINDS;
+    const listKinds = new Set([K.SPACE, K.FOLDER, K.LAYOUT]);
+    for (const id of gone) {
+      delete uploaded[id];
+      deferred.delete(id);
+    }
+    let pruned = false;
+    const prune = lists => {
+      for (const [key, value] of Object.entries(lists || {})) {
+        if (!Array.isArray(value)) {
+          prune(value);
+        } else if (value.some(id => gone.has(id))) {
+          lists[key] = value.filter(id => !gone.has(id));
+          pruned = true;
+        }
+      }
+    };
+    for (const entry of Object.values(uploaded)) {
+      if (listKinds.has(entry.k)) {
+        prune(entry.x);
+      }
+    }
+    return pruned;
+  }
+
+  /**
+   * Server acknowledged a put: the baseline advances from the SENT payload.
+   * @returns {boolean} whether a list has to follow the deletions
+   */
   function markUploaded({ records = [], deleted = [] }) {
     const uploaded = store().uploaded;
     for (const record of records) {
       if (record?.id && record.kind) {
         uploaded[record.id] = entryFor(record.kind, record.data);
+        deferred.delete(record.id);
       }
     }
-    for (const id of deleted) {
-      delete uploaded[id];
-    }
+    const pruned = deleted.length > 0 && forget(deleted);
     TS.store.save();
+    return pruned;
   }
 
   /** An incoming record was applied: its digests become the baseline. */
   function noteApplied(id, record) {
-    const uploaded = store().uploaded;
     if (!record) {
-      delete uploaded[id];
+      forget([id]);
     } else {
-      uploaded[id] = entryFor(record.kind, record.data);
+      store().uploaded[id] = entryFor(record.kind, record.data);
+      deferred.delete(id);
     }
     settleUntil.delete(id);
     TS.store.save();
+  }
+
+  /**
+   * Remote changes that did not take effect here (failed, or a deletion
+   * waiting for the user): lists follow the baseline for these ids until they
+   * are applied, uploaded or deleted.
+   */
+  function defer(ids) {
+    for (const id of ids) {
+      deferred.add(id);
+    }
+  }
+
+  /**
+   * Local deletions held back until the user confirms them; replaces the
+   * previous set. Lists keep naming them meanwhile.
+   * @returns {boolean} whether the set changed
+   */
+  function holdDeletions(ids) {
+    const next = new Set(ids);
+    if (next.size === heldDeletions.size && [...next].every(id => heldDeletions.has(id))) {
+      return false;
+    }
+    heldDeletions = next;
+    invalidate();
+    return true;
   }
 
   /** Whether a soft (title/icon) change of this record would upload now. */
@@ -432,6 +528,8 @@
     computeChanges,
     markUploaded,
     noteApplied,
+    defer,
+    holdDeletions,
     wantsSoftUpdate,
     dropBaseline,
     dropKeyBaselines,
@@ -451,6 +549,8 @@
       data.holds = {};
       delete data.generation;
       settleUntil.clear();
+      deferred.clear();
+      heldDeletions = new Set();
       TS.store.save();
     },
     getHolds: () => store().holds,
