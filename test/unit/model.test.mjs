@@ -184,6 +184,81 @@ test('container guids: built-ins are fixed, others are minted once and remembere
   assert.equal(TS.model.guidForContextId(9), 'builtin-1');
 });
 
+test('container guids: a profile without the default containers names its low ids itself', () => {
+  // Such a profile numbers the user's own containers from 2.
+  const identities = new Map();
+  useContainers(identities, nativeModel(identities, {}));
+  TS.model.current();
+  identities.set(2, { userContextId: 2, name: 'Bank', icon: 'dollar', color: 'green' });
+  const bank = TS.model.guidForContextId(2, { create: true });
+  assert.match(bank, /^[0-9a-f-]{36}$/);
+  // Another device's real built-in 2 is a different container.
+  assert.equal(TS.model.contextIdForGuid('builtin-2'), null);
+  assert.equal(TS.model.contextIdForGuid(bank), 2);
+
+  // Also when the container was made before the extension was installed, and
+  // before anything asked for its guid.
+  storeData = { version: 1, uploaded: {}, containers: {}, holds: {} };
+  assert.equal(TS.model.contextIdForGuid('builtin-2'), null);
+  assert.match(TS.model.guidForContextId(2, { create: true }), /^[0-9a-f-]{36}$/);
+  // The incoming built-in, created here under the next id, keeps its guid.
+  identities.set(3, { userContextId: 3, name: 'Work', icon: 'briefcase', color: 'orange' });
+  TS.model.registerContainerGuid('builtin-2', 3);
+  assert.equal(TS.model.guidForContextId(3), 'builtin-2');
+  assert.equal(TS.model.contextIdForGuid('builtin-2'), 3);
+});
+
+test('container guids: a low id that already synced as a built-in stays one', () => {
+  const identities = new Map([
+    [2, { userContextId: 2, name: 'Bank', icon: 'dollar', color: 'green' }],
+    [3, { userContextId: 3, name: 'New', icon: 'tree', color: 'red' }],
+  ]);
+  useContainers(identities);
+  storeData.uploaded['builtin-2'] = { k: 'container', h: 'x', s: '' };
+  assert.equal(TS.model.guidForContextId(2, { create: true }), 'builtin-2');
+  assert.match(TS.model.guidForContextId(3, { create: true }), /^[0-9a-f-]{36}$/);
+});
+
+test('container guids: renamed defaults stay built-in for good', () => {
+  const identities = new Map([
+    [1, { userContextId: 1, icon: 'fingerprint', color: 'blue' }],
+    [2, { userContextId: 2, name: 'Job', icon: 'briefcase', color: 'orange' }],
+    [6, { userContextId: 6, name: 'Mine', icon: 'tree', color: 'red' }],
+  ]);
+  useContainers(identities);
+  assert.equal(TS.model.guidForContextId(2), 'builtin-2');
+  identities.set(1, { userContextId: 1, name: 'Me', icon: 'fingerprint', color: 'blue' });
+  assert.equal(TS.model.guidForContextId(1), 'builtin-1');
+  identities.delete(1);
+  assert.equal(TS.model.guidForContextId(2), 'builtin-2');
+  assert.match(TS.model.guidForContextId(6, { create: true }), /^[0-9a-f-]{36}$/);
+});
+
+test('a missing default container is created on demand and not uploaded until renamed', () => {
+  const identities = new Map([[2, { userContextId: 2, name: 'Bank', icon: 'dollar', color: 'green' }]]);
+  useContainers(identities);
+  TS.env.modules.ContextualIdentityService.create = (name, icon, color) => {
+    const identity = { userContextId: 7, name, icon, color };
+    identities.set(7, identity);
+    return identity;
+  };
+  assert.equal(TS.model.ensureBuiltinContainer('unknown-guid'), null);
+  assert.equal(TS.model.ensureBuiltinContainer('builtin-1'), 7);
+  assert.equal(TS.model.ensureBuiltinContainer('builtin-1'), 7, 'only once');
+  assert.deepEqual([identities.get(7).name, identities.get(7).icon, identities.get(7).color], ['Personal', 'fingerprint', 'blue']);
+  const names = () => {
+    TS.model.invalidate();
+    return plain([...TS.model.current().map.values()].filter(r => r.kind === 'container').map(r => r.data.name));
+  };
+  assert.deepEqual(names(), ['Bank']);
+  // Someone else's container that looks the same does not take it over.
+  const look = { name: 'Personal', icon: 'fingerprint', color: 'blue' };
+  assert.equal(TS.model.adoptMatchingContainer('remote', look, new Set(['remote'])), null);
+  identities.get(7).name = 'Me';
+  assert.deepEqual(names(), ['Bank', 'Me']);
+  assert.equal(TS.model.guidForContextId(7), 'builtin-1');
+});
+
 /** Zen's own ZenSpacesSyncModel container map, as the engine sees it. */
 function nativeModel(identities, map) {
   return {
@@ -226,6 +301,7 @@ test("container guids: Zen's own map is taken over instead of minting", () => {
 
 test("container guids: Zen's guid is not taken when a live built-in already answers to it", () => {
   const identities = new Map([
+    [1, { userContextId: 1, icon: 'fingerprint', color: 'blue' }],
     [2, { userContextId: 2, name: 'Work', icon: 'briefcase', color: 'orange' }],
     [6, { userContextId: 6, name: 'Work', icon: 'briefcase', color: 'pink' }],
   ]);
@@ -265,6 +341,7 @@ test("container guids: a profile that minted its own guids switches to Zen's onc
 
 test('container guids: an unshared local container with the same name, icon and color takes an incoming guid', () => {
   const identities = new Map([
+    [1, { userContextId: 1, icon: 'fingerprint', color: 'blue' }],
     [2, { userContextId: 2, name: 'Shop', icon: 'cart', color: 'red' }],
     [8, { userContextId: 8, name: 'Shop', icon: 'cart', color: 'red' }],
     [9, { userContextId: 9, name: 'Bank', icon: 'dollar', color: 'green' }],

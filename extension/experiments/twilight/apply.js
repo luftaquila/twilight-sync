@@ -61,7 +61,7 @@
     if (!containerGuid) {
       return 0;
     }
-    const mapped = TS.model.contextIdForGuid(containerGuid);
+    const mapped = TS.model.ensureBuiltinContainer(containerGuid);
     if (mapped === null) {
       // Its container record hasn't applied here yet: fail and redeliver.
       throw new Error(`unknown container ${containerGuid}`);

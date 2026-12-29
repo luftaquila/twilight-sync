@@ -61,7 +61,11 @@
   - Otherwise a stored hold; the projection reports the remote URL. Resolved on unload, local navigation (local wins), convergence or idleness
 - Pinned and essential identity is the pin target (`_zenPinnedInitialState`, set before pinning)
 - Kind changes (open, pinned, essential) are field updates on one record, in order: essential cleared, pin state, space move, folder membership
-- Container guid resolution (`model.js`): store map, then `builtin-N` for a live built-in, then Zen's own map (`ZenSpacesSyncModel`, optional), then a minted uuid
+- Default containers (`builtin-N`, `model.isBuiltin`): decided once per profile, never by a low id alone
+  - Profiles created without them number the user's own containers from 2
+  - Default: unnamed, or a low id in a profile that has an unnamed low id or id 1, or already in the baseline as `builtin-N`
+  - Unnamed defaults have no record; `ensureBuiltinContainer` creates a missing one for an incoming space or tab and it stays without a record until renamed
+- Container guid resolution (`model.js`): store map, then `builtin-N` for a live default, then Zen's own map (`ZenSpacesSyncModel`, optional), then a minted uuid
   - A Zen guid another local container already answers to is never adopted
   - Incoming unknown guid tries `adoptMatchingContainer` first: a non-built-in local container with identical name, icon and color, unknown to Zen's sync, whose guid is in neither the baseline nor the batch
   - `adoptNativeContainerGuids` once per profile (`nativeContainersAdopted`); the replaced guid is tombstoned

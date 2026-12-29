@@ -250,7 +250,7 @@ class Browser {
     this.dir = join(WORK, `profile-${name}`);
   }
 
-  writeProfile(autoInitial) {
+  writeProfile(autoInitial, extraPrefs = {}) {
     mkdirSync(this.dir, { recursive: true });
     const prefs = {
       'marionette.port': this.port,
@@ -277,6 +277,7 @@ class Browser {
       'extensions.twilightSync.enabled': true,
       'extensions.twilightSync.autoInitial': autoInitial,
       'extensions.twilightSync.idleRetargetMs': 2000,
+      ...extraPrefs,
     };
     writeFileSync(
       join(this.dir, 'user.js'),
@@ -883,12 +884,19 @@ try {
     extraBrowsers.push(C);
     const local = await C.openTab(page(90));
     await C.exec(`W.gBrowser.pinTab(el(arguments[0]));`, [local]);
-    // Containers: one that Zen's own sync named (a built-in recreated under a
-    // new id) keeps that shared guid; one made here with the same name, icon
-    // and color as a server container (G4C) is reused, not duplicated.
+    // Containers: C's own first one keeps its identity although it has the
+    // same low id as A's (G4C); one that Zen's own sync named (a built-in
+    // recreated under a new id) keeps that shared guid; one made here with the
+    // same name, icon and color as a server container (G4C) is reused, not
+    // duplicated.
+    const ownCtx = await C.exec(`return CIS().create('C Own', 'tree', 'red').userContextId;`);
     const nativeCtx = await C.exec(`
-      if (CIS().getPublicIdentityFromId(2)) CIS().remove(2);
-      const work = CIS().create('Native Work', 'briefcase', 'orange');
+      if (CIS().getPublicIdentityFromId(2)?.name !== 'C Own') CIS().remove(2);
+      let work = CIS().create('Native Work', 'briefcase', 'orange');
+      while (work.userContextId <= 4) {
+        CIS().remove(work.userContextId);
+        work = CIS().create('Native Work', 'briefcase', 'orange');
+      }
       ChromeUtils.importESModule('resource:///modules/zen/ZenSpacesSyncModel.sys.mjs')
         .ZenSpacesSyncModel.registerContainerGuid('builtin-2', work.userContextId);
       CIS().create('E2E Container', 'fingerprint', 'purple');
@@ -910,7 +918,7 @@ try {
       { timeout: 30000, label: "C's container on A" }
     );
     const containerNames = [...observer.records.values()].filter(r => r.kind === 'container').map(r => r.data?.name);
-    for (const name of ['E2E Container', 'Native Work']) {
+    for (const name of ['E2E Container', 'Native Work', 'C Own']) {
       const n = containerNames.filter(x => x === name).length;
       assert(n === 1, `${n} '${name}' records on the server: ${JSON.stringify(containerNames)}`);
     }
@@ -918,11 +926,44 @@ try {
     assert(onC === 1, `${onC} 'E2E Container' containers on C`);
     const works = await C.exec(`return CIS().getPublicIdentities().filter(i => i.name === 'Native Work').map(i => i.userContextId);`);
     assert(works.length === 1 && works[0] === nativeCtx, `C's 'Native Work' containers: ${JSON.stringify(works)}`);
+    const own = await C.exec(`return CIS().getPublicIdentityFromId(arguments[0])?.name;`, [ownCtx]);
+    assert(own === 'C Own', `C's own container became ${own}`);
     await sleep(3000);
     await quietFor(10000, 'three devices after the merge');
     await C.quit();
     extraBrowsers.splice(extraBrowsers.indexOf(C), 1);
-    return `union; containers ${JSON.stringify(containerNames)}`;
+    return `union; own container ${ownCtx}; containers ${JSON.stringify(containerNames)}`;
+  });
+
+  await gate('G17', 'a tab in an unrenamed default container reaches a device without the default containers', async () => {
+    const D = new Browser('d', B.port + 200);
+    D.writeProfile('merge', { 'zen.containers.create-default-identities': true });
+    await D.launch();
+    extraBrowsers.push(D);
+    assert(await D.exec(`const i = CIS().getPublicIdentityFromId(1); return !!i && !i.name;`), 'D has no unnamed default container');
+    const id = await D.execAsync(
+      `const t = W.gBrowser.addTrustedTab(arguments[0], { userContextId: 1, inBackground: true });
+       const wait = () => (t.id ? done(t.id) : setTimeout(wait, 100));
+       wait();`,
+      [page(95)]
+    );
+    await sleep(1500);
+    await D.install();
+    const containerOf = async b =>
+      b.exec(`const t = el(arguments[0]); return t ? CIS().getPublicIdentityFromId(t.userContextId)?.name ?? null : null;`, [id]);
+    for (const b of [A, B]) {
+      await waitFor(async () => (await containerOf(b)) === 'Personal', { timeout: 60000, label: `tab in Personal on ${b.name}` });
+    }
+    assert(!observer.records.has('builtin-1'), 'an unrenamed default container was uploaded');
+    await sleep(3000);
+    const quiet = await quietFor(8000, 'default container created on demand');
+    await D.exec(`CIS().update(1, 'Private', 'fingerprint', 'blue');`);
+    for (const b of [A, B]) {
+      await waitFor(async () => (await containerOf(b)) === 'Private', { timeout: 75000, label: `renamed container on ${b.name}` });
+    }
+    await D.quit();
+    extraBrowsers.splice(extraBrowsers.indexOf(D), 1);
+    return quiet;
   });
 
   await gate('G16', 'closing nearly every tab asks first, then deletes everywhere after confirmations', async () => {

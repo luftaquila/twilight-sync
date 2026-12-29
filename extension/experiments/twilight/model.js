@@ -5,7 +5,8 @@
  * twilight-sync engine — model: projections vs. the uploaded baseline.
  *
  * Container identity follows Zen's ZenSpacesSyncModel (userContextId → guid,
- * built-in containers as "builtin-N"). Change detection:
+ * Firefox's default containers as "builtin-N"), except that a low id alone
+ * does not make a container a default one (isBuiltin). Change detection:
  *   - a record is CHANGED when its hard digest differs from the baseline, or
  *     its soft digest (tab title / icon) differs within SETTLE_MS of a hard
  *     change made here (so the title that arrives after a navigation still
@@ -25,6 +26,12 @@
   const SETTLE_MS = 20000;
   const BUILTIN_CONTAINER_MAX = 4;
   const BUILTIN_GUID_PREFIX = "builtin-";
+  const BUILTIN_CONTAINERS = {
+    1: { l10nId: "user-context-personal2", name: "Personal", icon: "fingerprint", color: "blue" },
+    2: { l10nId: "user-context-work2", name: "Work", icon: "briefcase", color: "orange" },
+    3: { l10nId: "user-context-banking2", name: "Banking", icon: "dollar", color: "green" },
+    4: { l10nId: "user-context-shopping2", name: "Shopping", icon: "cart", color: "pink" },
+  };
 
   let cache = null;
   const settleUntil = new Map();
@@ -52,7 +59,9 @@
 
   function nativeGuidFor(id) {
     try {
-      return nativeModel()?.guidForContextId(id) || null;
+      const guid = nativeModel()?.guidForContextId(id) || null;
+      // Zen calls every low id built-in, so that answer carries no information.
+      return builtinIdOf(guid) === id && !isBuiltin(id) ? null : guid;
     } catch (e) {
       return null;
     }
@@ -64,6 +73,40 @@
     }
     const id = Number(guid.slice(BUILTIN_GUID_PREFIX.length));
     return Number.isSafeInteger(id) && id > 0 && id <= BUILTIN_CONTAINER_MAX ? id : null;
+  }
+
+  /**
+   * The low ids that are Firefox's default containers, decided once per
+   * profile. A profile created without them (Zen's
+   * zen.containers.create-default-identities) numbers the user's own
+   * containers from 2, so on two devices the same low id can be two different
+   * containers. Defaults show by an unnamed container or id 1; a low id that
+   * already synced as a built-in stays one.
+   */
+  function builtinIds() {
+    const data = store();
+    if (!data.builtinContainers) {
+      const low = (CIS()?.getPublicIdentities() || []).filter(i => i.userContextId <= BUILTIN_CONTAINER_MAX);
+      const seeded = low.some(i => !i.name || i.userContextId === 1);
+      const mapped = new Set(Object.values(data.containers));
+      data.builtinContainers = low
+        .map(i => i.userContextId)
+        .filter(id => {
+          const guid = `${BUILTIN_GUID_PREFIX}${id}`;
+          return !(id in data.containers) && !mapped.has(guid) && (seeded || !!data.uploaded[guid]);
+        });
+      TS.store.save();
+    }
+    return data.builtinContainers;
+  }
+
+  /** Whether the container `id` is one of Firefox's defaults, renamed or not. */
+  function isBuiltin(id) {
+    if (id > BUILTIN_CONTAINER_MAX) {
+      return false;
+    }
+    const identity = CIS()?.getPublicIdentityFromId(id);
+    return !!identity && (!identity.name || builtinIds().includes(id));
   }
 
   /** Whether a local container other than `id` already answers to `guid`. */
@@ -78,7 +121,7 @@
       builtin !== null &&
       builtin !== id &&
       !(builtin in containers) &&
-      !!CIS()?.getPublicIdentityFromId(builtin)
+      isBuiltin(builtin)
     );
   }
 
@@ -100,7 +143,7 @@
     if (existing) {
       return existing;
     }
-    if (id <= BUILTIN_CONTAINER_MAX) {
+    if (isBuiltin(id)) {
       return `${BUILTIN_GUID_PREFIX}${id}`;
     }
     const native = nativeGuidFor(id);
@@ -135,7 +178,7 @@
       }
     }
     const builtin = builtinIdOf(guid);
-    if (builtin !== null && !(builtin in data.containers) && CIS()?.getPublicIdentityFromId(builtin)) {
+    if (builtin !== null && !(builtin in data.containers) && isBuiltin(builtin)) {
       return builtin;
     }
     // Known only to Zen's own sync on this profile (e.g. a built-in container
@@ -146,7 +189,12 @@
     } catch (e) {
       native = null;
     }
-    if (native !== null && !(native in data.containers) && CIS()?.getPublicIdentityFromId(native)) {
+    if (
+      native !== null &&
+      native !== builtin && // by its low id alone, see nativeGuidFor
+      !(native in data.containers) &&
+      CIS()?.getPublicIdentityFromId(native)
+    ) {
       data.containers[native] = guid;
       TS.store.save();
       return native;
@@ -157,6 +205,45 @@
   function registerContainerGuid(guid, userContextId) {
     store().containers[userContextId] = guid;
     TS.store.save();
+  }
+
+  /**
+   * contextIdForGuid, creating a default container this profile lacks. An
+   * unrenamed default has no record of its own, so a space or tab can name one
+   * that nothing else announced. The new container is not uploaded either
+   * until the user renames it.
+   * @returns {number|null}
+   */
+  function ensureBuiltinContainer(guid) {
+    const existing = contextIdForGuid(guid);
+    if (existing !== null) {
+      return existing;
+    }
+    const preset = BUILTIN_CONTAINERS[builtinIdOf(guid)];
+    if (!preset) {
+      return null;
+    }
+    let name = "";
+    try {
+      name = CIS().formatContextLabel(preset.l10nId);
+    } catch (e) {
+      // The English name below.
+    }
+    name ||= preset.name;
+    // Decide about the existing containers before adding this one.
+    builtinIds();
+    const identity = CIS().create(name, preset.icon, preset.color);
+    (store().synthesizedContainers ||= {})[guid] = name;
+    registerContainerGuid(guid, identity.userContextId);
+    return identity.userContextId;
+  }
+
+  /** Containers with a record: unrenamed defaults have none, made here or not. */
+  function syncedIdentities() {
+    const data = store();
+    return (CIS()?.getPublicIdentities() || []).filter(
+      i => i.name && data.synthesizedContainers?.[data.containers[i.userContextId]] !== i.name
+    );
   }
 
   /**
@@ -175,7 +262,7 @@
     const changed = [];
     for (const identity of CIS()?.getPublicIdentities() || []) {
       const id = identity.userContextId;
-      if (id <= BUILTIN_CONTAINER_MAX) {
+      if (isBuiltin(id)) {
         continue;
       }
       const native = nativeGuidFor(id);
@@ -208,14 +295,14 @@
     const data = store();
     for (const identity of CIS()?.getPublicIdentities() || []) {
       const id = identity.userContextId;
-      if (id <= BUILTIN_CONTAINER_MAX || identity.name !== name) {
+      if (isBuiltin(id) || identity.name !== name) {
         continue;
       }
       if ((identity.icon || "") !== (icon || "") || (identity.color || "") !== (color || "")) {
         continue;
       }
       const mapped = data.containers[id];
-      if (mapped && (data.uploaded[mapped] || batchGuids.has(mapped))) {
+      if (mapped && (data.uploaded[mapped] || batchGuids.has(mapped) || data.synthesizedContainers?.[mapped])) {
         continue;
       }
       if (nativeGuidFor(id)) {
@@ -231,6 +318,7 @@
 
   function forgetContainerGuid(guid) {
     const data = store();
+    delete data.synthesizedContainers?.[guid];
     for (const [id, mapped] of Object.entries(data.containers)) {
       if (mapped === guid) {
         delete data.containers[id];
@@ -256,7 +344,7 @@
     const { map, pending } = TS.project.build(sidebar, {
       options: opts,
       guidForContextId,
-      containerIdentities: () => CIS()?.getPublicIdentities() || [],
+      containerIdentities: syncedIdentities,
       liveFolderData: id => TS.env.modules.ZenLiveFoldersManager?.getSyncableFolderData(id) ?? null,
       holds: data.holds,
       keys: TS.keys.project(data.uploaded, !!opts.shortcuts),
@@ -520,6 +608,7 @@
     guidForContextId,
     contextIdForGuid,
     registerContainerGuid,
+    ensureBuiltinContainer,
     forgetContainerGuid,
     adoptNativeContainerGuids,
     adoptMatchingContainer,

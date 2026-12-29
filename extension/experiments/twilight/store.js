@@ -8,6 +8,10 @@
  *               — what the server holds for each id, as far as we know
  *               (advanced only from acknowledged payloads and applied records)
  *   containers  { userContextId: guid } — per-profile container identity map
+ *   builtinContainers  ids that are Firefox's default containers, decided once
+ *               (model.builtinIds)
+ *   synthesizedContainers  { guid: name } default containers created here for
+ *               an incoming space or tab; no record while the name is unchanged
  *   nativeContainersAdopted  true once Zen's own container guids were taken
  *               over (model.adoptNativeContainerGuids, runs once)
  *   holds       { tabId: { url, title, icon, localUrl, since } } — remote
